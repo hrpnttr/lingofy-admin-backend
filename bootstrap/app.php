@@ -22,6 +22,8 @@ return Application::configure(basePath: dirname(__DIR__))
             'tenant.admin' => AuthenticateTenantAdmin::class,
             'tenant.role' => EnsureTenantAdminRole::class,
         ]);
+
+        $middleware->trustProxies(at: '*');
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(
