@@ -22,6 +22,11 @@ return [
         'key' => env('RESEND_API_KEY'),
     ],
 
+    // The admin site, where staff password reset links point.
+    'admin_site' => [
+        'url' => env('ADMIN_SITE_URL', 'http://127.0.0.1:8002'),
+    ],
+
     'ses' => [
         'key' => env('AWS_ACCESS_KEY_ID'),
         'secret' => env('AWS_SECRET_ACCESS_KEY'),

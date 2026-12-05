@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Attendance\AttendanceRate;
 use App\Http\Controllers\Controller;
 use App\Quiz\QuizQuestionNormalizer;
 use App\Quiz\QuizResultGrader;
@@ -14,7 +15,10 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
+use Throwable;
 
 class AdminDataController extends Controller
 {
@@ -218,15 +222,23 @@ class AdminDataController extends Controller
         $assignedTasks = $studentRows->sum('assigned_tasks');
         $completedTasks = $studentRows->sum('completed_tasks');
 
+        $attendanceRecords = DB::table('session_attendances')
+            ->join('class_sessions', 'session_attendances.session_id', '=', 'class_sessions.id')
+            ->leftJoin('session_excuses', 'session_attendances.excuse_id', '=', 'session_excuses.id')
+            ->where('class_sessions.tenant_id', $tenantId)
+            ->get(['session_attendances.student_id', 'class_sessions.class_id', 'session_attendances.status', 'session_excuses.status as excuse_status']);
+
         $enrolledCourseIdsByStudent = $students->mapWithKeys(function ($student) use ($enrollments) {
             $contents = json_decode($enrollments->get($student->id)->contents ?? '[]', true) ?: [];
 
             return [$student->id => collect($contents)->pluck('courseId')->map(fn ($id) => (int) $id)->unique()->values()];
         });
-        $studentProgress = function (Collection $quizIds, int $courseId) use ($students, $enrolledCourseIdsByStudent, $attemptsByStudent): array {
+        $studentProgress = function (Collection $quizIds, int $courseId, Collection $classIds) use ($students, $enrolledCourseIdsByStudent, $attemptsByStudent, $attendanceRecords): array {
+            $scopedAttendance = $attendanceRecords->whereIn('class_id', $classIds);
             $members = $students->filter(fn ($student) => $enrolledCourseIdsByStudent->get($student->id)->contains($courseId))
-                ->map(function ($student) use ($attemptsByStudent, $quizIds) {
+                ->map(function ($student) use ($attemptsByStudent, $quizIds, $scopedAttendance) {
                     $scopedAttempts = $attemptsByStudent->get($student->id, collect())->whereIn('quiz_id', $quizIds);
+                    $attendance = AttendanceRate::summarize($scopedAttendance->where('student_id', $student->id));
 
                     return [
                         'id' => $student->id,
@@ -236,6 +248,8 @@ class AdminDataController extends Controller
                         'completed_tasks' => $scopedAttempts->pluck('quiz_id')->unique()->count(),
                         'submission_count' => $scopedAttempts->count(),
                         'last_active' => $scopedAttempts->first()->createdAt ?? null,
+                        'attendance_rate' => $attendance['rate'],
+                        'attendance' => $attendance,
                     ];
                 })->values();
             $assigned = $members->sum('assigned_tasks');
@@ -246,13 +260,14 @@ class AdminDataController extends Controller
                 'submission_count' => $members->sum('submission_count'),
                 'on_track' => $members->filter(fn ($student) => $student['assigned_tasks'] > 0 && $student['completed_tasks'] >= $student['assigned_tasks'] * 0.75)->count(),
                 'average_completion' => $assigned > 0 ? (int) round(($members->sum('completed_tasks') / $assigned) * 100) : 0,
+                'attendance_rate' => AttendanceRate::summarize($scopedAttendance->whereIn('student_id', $members->pluck('id')))['rate'],
                 'students' => $members,
             ];
         };
 
         $quizzesByClass = $quizzes->groupBy('class_id');
         $classGroups = $classes->sortBy('class_name', SORT_NATURAL | SORT_FLAG_CASE)->map(function ($class) use ($courses, $quizzesByClass, $studentProgress) {
-            $progress = $studentProgress($quizzesByClass->get($class->id, collect())->pluck('id'), (int) $class->course_id);
+            $progress = $studentProgress($quizzesByClass->get($class->id, collect())->pluck('id'), (int) $class->course_id, collect([$class->id]));
 
             return [
                 'id' => $class->id,
@@ -265,7 +280,7 @@ class AdminDataController extends Controller
 
         $courseGroups = $courses->map(function ($title, $courseId) use ($classes, $quizzes, $studentProgress) {
             $courseClassIds = $classes->where('course_id', $courseId)->pluck('id');
-            $progress = $studentProgress($quizzes->whereIn('class_id', $courseClassIds)->pluck('id'), (int) $courseId);
+            $progress = $studentProgress($quizzes->whereIn('class_id', $courseClassIds)->pluck('id'), (int) $courseId, $courseClassIds);
             unset($progress['students']);
 
             return [
@@ -510,6 +525,9 @@ class AdminDataController extends Controller
                 || ! empty($material['url'])
                 || ! empty($material['link']),
         ));
+        $class->materials = array_map(fn ($material) => is_array($material) && ! empty($material['fileKey'])
+            ? [...$material, 'url' => $this->materialFileUrl($material)]
+            : $material, $class->materials);
         $quiz = DB::table('quizzes')
             ->where('class_id', $classId)
             ->where('tenant_id', $tenantId)
@@ -541,14 +559,41 @@ class AdminDataController extends Controller
             'materials' => ['sometimes', 'array', 'max:50'],
             'materials.*' => ['array'],
             'materials.*.title' => ['required_with:materials', 'string', 'max:255'],
-            'materials.*.type' => ['required_with:materials', 'in:video,pdf,link'],
+            'materials.*.type' => ['required_with:materials', 'in:video,pdf,link,image,document'],
             'materials.*.fileName' => ['nullable', 'string', 'max:255', 'regex:/^[A-Za-z0-9][A-Za-z0-9._ -]*$/'],
-            'materials.*.url' => ['nullable', 'url', 'max:2000'],
+            'materials.*.fileKey' => ['nullable', 'string', 'max:500'],
+            'materials.*.url' => ['nullable', 'string', 'max:4000'],
             'materials.*.link' => ['nullable', 'url', 'max:2000'],
         ]);
 
+        $existingMaterials = json_decode($class->materials ?: '[]', true) ?: [];
+        $existingFiles = collect($existingMaterials)
+            ->filter(fn ($material): bool => is_array($material) && ! empty($material['fileKey']))
+            ->keyBy('fileKey');
+        $removedFileKeys = [];
+
         if (array_key_exists('materials', $data)) {
             foreach ($data['materials'] as &$material) {
+                if (! empty($material['fileKey'])) {
+                    $stored = $existingFiles->get($material['fileKey'])
+                        ?? ClassMaterialUploadController::verifiedNewFile(
+                            $material['fileKey'],
+                            ClassMaterialUploadController::tenantFolder($request->attributes->get('tenant')),
+                            $classId,
+                        );
+                    $material = [
+                        'title' => $material['title'],
+                        ...collect($stored)->only(['fileKey', 'fileName', 'type', 'mimeType', 'size'])->all(),
+                    ];
+
+                    continue;
+                }
+                if (in_array($material['type'] ?? null, ['image', 'document'], true)) {
+                    return response()->json(['message' => 'Pictures and documents must be uploaded as files.'], 422);
+                }
+                if (! empty($material['url']) && filter_var($material['url'], FILTER_VALIDATE_URL) === false) {
+                    return response()->json(['message' => 'Enter a valid material URL.'], 422);
+                }
                 if (empty($material['url']) && ! empty($material['link'])) {
                     $material['url'] = $material['link'];
                 }
@@ -565,13 +610,22 @@ class AdminDataController extends Controller
             }
             unset($material);
 
-            $existingMaterials = json_decode($class->materials ?: '[]', true) ?: [];
+            $keptFileKeys = collect($data['materials'])->pluck('fileKey')->filter()->all();
+            $removedFileKeys = $existingFiles->keys()->diff($keptFileKeys)->values()->all();
             $quizMaterials = array_values(array_filter($existingMaterials, fn ($material): bool => is_array($material) && ($material['type'] ?? null) === 'quiz'));
             $data['materials'] = json_encode(array_merge($data['materials'], $quizMaterials));
         }
 
         $data['updated_at'] = now();
         DB::table('classes')->where('id', $classId)->update($data);
+
+        if ($removedFileKeys !== []) {
+            try {
+                Storage::disk(ClassMaterialUploadController::DISK)->delete($removedFileKeys);
+            } catch (Throwable $exception) {
+                Log::warning('Removed class material files could not be deleted from storage.', ['class_id' => $classId, 'keys' => $removedFileKeys, 'error' => $exception->getMessage()]);
+            }
+        }
 
         return $this->classContent($request, $classId);
     }
@@ -863,6 +917,28 @@ class AdminDataController extends Controller
      *
      * @return Collection<int, array{id: int, name: string, base_type: string, input_control: string, input_label: string, grading_mode: string, settings: array<string, mixed>, is_active: bool, sort_order: int}>
      */
+    /**
+     * A 30-minute link staff can use to open an uploaded material, or null when storage can't sign one.
+     * The content type comes from the file's extension, whatever the upload claimed.
+     *
+     * @param  array{fileKey: string, fileName?: string}  $material
+     */
+    private function materialFileUrl(array $material): ?string
+    {
+        $extension = strtolower(pathinfo($material['fileKey'], PATHINFO_EXTENSION));
+        $mime = ClassMaterialUploadController::ALLOWED_FILES[$extension]['mime'] ?? 'application/octet-stream';
+        $fileName = str_replace('"', '', $material['fileName'] ?? basename($material['fileKey']));
+
+        try {
+            return Storage::disk(ClassMaterialUploadController::DISK)->temporaryUrl($material['fileKey'], now()->addMinutes(30), [
+                'ResponseContentType' => $mime,
+                'ResponseContentDisposition' => "inline; filename=\"{$fileName}\"",
+            ]);
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
     private function placementTestQuery(Request $request, int $placementTestId): Builder
     {
         return DB::table('quizzes')
